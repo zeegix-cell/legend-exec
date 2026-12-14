@@ -24,6 +24,15 @@
     <EmbeddedResource Remove="Installer\**" />
   </ItemGroup>
 
+  <!-- Build output: stale DLLs here would shadow the real QuorumAPI reference. -->
+  <ItemGroup>
+    <Compile Remove="dist\**;release\**" />
+    <None Remove="dist\**;release\**" />
+    <Page Remove="dist\**;release\**" />
+    <Content Remove="dist\**;release\**" />
+    <EmbeddedResource Remove="dist\**;release\**" />
+  </ItemGroup>
+
   <ItemGroup>
     <Resource Include="Fonts\*.ttf" />
     <Resource Include="Assets\Legend.ico" />
@@ -38,5 +47,22 @@
       <Link>bin\%(RecursiveDir)%(Filename)%(Extension)</Link>
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </Content>
+    <Content Include="Assets\Monaco\**\*">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </Content>
   </ItemGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.Web.WebView2" Version="1.0.4314.35" />
+    <PackageReference Include="Fody" Version="6.8.2" PrivateAssets="all" />
+    <PackageReference Include="Costura.Fody" Version="5.7.0" PrivateAssets="all" />
+  </ItemGroup>
+
+  <!-- QuorumAPI ships inside Legend.exe (Costura); drop the loose copy from the output. -->
+  <Target Name="HideQuorumApiFromBuild" AfterTargets="Build">
+    <Delete Files="$(OutDir)QuorumAPI.dll" />
+  </Target>
+  <Target Name="HideQuorumApiFromPublish" AfterTargets="Publish">
+    <Delete Files="$(PublishDir)QuorumAPI.dll" />
+  </Target>
 </Project>

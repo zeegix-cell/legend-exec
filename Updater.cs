@@ -113,6 +113,7 @@ namespace Legend
                 "$ErrorActionPreference = 'SilentlyContinue'",
                 "Wait-Process -Id " + Environment.ProcessId + " -Timeout 120",
                 "Start-Sleep -Milliseconds 800",
+                "Remove-Item -Path '" + Path.Combine(appDir, "QuorumAPI.dll").Replace("'", "''") + "' -Force",
                 "Copy-Item -Path '" + stagingDir.Replace("'", "''") + "\\*' -Destination '" + appDir.Replace("'", "''") + "' -Recurse -Force",
                 "Start-Process -FilePath '" + exe.Replace("'", "''") + "'",
                 "Start-Sleep -Seconds 2",

@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Net.Http;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
 using System.Threading.Tasks;
@@ -10,10 +11,12 @@ using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Documents;
 using System.Windows.Input;
+using System.Windows.Interop;
 using System.Windows.Media;
 using System.Windows.Media.Animation;
 using System.Windows.Media.Imaging;
 using System.Windows.Threading;
+using Microsoft.Web.WebView2.Core;
 using QuorumAPI;
 using COP = QuorumAPI.COP;
 using DColor = System.Drawing.Color;
@@ -25,15 +28,73 @@ namespace Legend
         public enum Page { Home, Editor, Hub, Settings }
         Page currentPage = Page.Home;
 
-        static readonly Color AccentC = Color.FromRgb(0xF0, 0xF1, 0xF3);
-        static readonly Color MutedC = Color.FromRgb(0x6E, 0x6E, 0x6E);
-        static readonly Color TabBgC = Color.FromRgb(0x14, 0x14, 0x14);
-        static readonly Color TabBgActiveC = Color.FromRgb(0x1A, 0x1A, 0x1A);
-        static readonly Color TextC = Color.FromRgb(0xE6, 0xE6, 0xE6);
-        static readonly Color SoftC = Color.FromRgb(0xBD, 0xBD, 0xBD);
+        Color AccentC = Color.FromRgb(0xF0, 0xF1, 0xF3);
+        Color MutedC = Color.FromRgb(0x6E, 0x6E, 0x6E);
+        Color TabBgC = Color.FromRgb(0x14, 0x14, 0x14);
+        Color TabBgActiveC = Color.FromRgb(0x1A, 0x1A, 0x1A);
+        Color TextC = Color.FromRgb(0xE6, 0xE6, 0xE6);
+        Color SoftC = Color.FromRgb(0xBD, 0xBD, 0xBD);
         static readonly Color PositiveC = Color.FromRgb(0xE4, 0xE6, 0xEA);
         static readonly Color WarningC = Color.FromRgb(0xE8, 0xA3, 0x3D);
         static readonly Color ErrorC = Color.FromRgb(0xE5, 0x4B, 0x4B);
+
+        sealed class Theme
+        {
+            public string Name;
+            public Color Bg, Panel, Panel2, Line, Text, Soft, Muted, Accent, Blue;
+        }
+
+        static readonly Theme[] Themes =
+        {
+            new Theme
+            {
+                Name = "Midnight", Bg = C("#0B0B0B"), Panel = C("#101010"), Panel2 = C("#141414"),
+                Line = C("#1E1E1E"), Text = C("#E6E6E6"), Soft = C("#BDBDBD"),
+                Muted = C("#6E6E6E"), Accent = C("#F0F1F3"), Blue = C("#A9ACB2")
+            },
+            new Theme
+            {
+                Name = "Void", Bg = C("#08090D"), Panel = C("#0D0F16"), Panel2 = C("#12151D"),
+                Line = C("#1D222C"), Text = C("#E8ECF5"), Soft = C("#B4BDCC"),
+                Muted = C("#69738A"), Accent = C("#7FB2FF"), Blue = C("#5B8DEF")
+            },
+            new Theme
+            {
+                Name = "Crimson", Bg = C("#0A0708"), Panel = C("#110C0E"), Panel2 = C("#160F12"),
+                Line = C("#2A1A20"), Text = C("#F2E9EC"), Soft = C("#C6B4BB"),
+                Muted = C("#806A73"), Accent = C("#FF4D6D"), Blue = C("#E5333A")
+            },
+            new Theme
+            {
+                Name = "Matrix", Bg = C("#060F0B"), Panel = C("#0A1611"), Panel2 = C("#0E1C16"),
+                Line = C("#1A2E24"), Text = C("#E4F5EC"), Soft = C("#AECBB9"),
+                Muted = C("#5F7D6B"), Accent = C("#3DFFA2"), Blue = C("#1FBF75")
+            },
+        };
+
+        static Color C(string hex) => (Color)ColorConverter.ConvertFromString(hex);
+
+        static Color Mix(Color a, Color b, double t) => Color.FromRgb(
+            (byte)(a.R + (b.R - a.R) * t),
+            (byte)(a.G + (b.G - a.G) * t),
+            (byte)(a.B + (b.B - a.B) * t));
+
+        int themeIndex = -1;
+        readonly List<Border> themeCards = new List<Border>();
+
+        static readonly (string Name, string Hex)[] EditorAccents =
+        {
+            ("Theme", null), ("Blue", "#7FB2FF"), ("Violet", "#9D8CFF"), ("Pink", "#F07CD0"),
+            ("Red", "#FF6B6B"), ("Amber", "#FFB454"), ("Mint", "#56D9A0"), ("Cyan", "#45D3E8"),
+            ("White", "#F0F1F3")
+        };
+
+        int editorAccent;
+        readonly List<Border> accentCards = new List<Border>();
+
+        DispatcherTimer smoothTimer;
+        ScrollViewer smoothViewer;
+        double smoothTarget;
 
         readonly QuorumModule quorum = new QuorumModule();
         bool quorumReady;
@@ -57,6 +118,12 @@ namespace Legend
         bool showTerminal = true;
         bool cpuLimiter = false;
         bool hardwareAccel = true;
+        bool restoreOnExit = true;
+        bool inGameConsole = false;
+
+        string editorText = "";
+        bool editorReady;
+        int editorFontSize = 13;
 
         private static readonly HttpClient httpClient = CreateHttpClient();
         private static int hubRequestId;
@@ -74,17 +141,9 @@ namespace Legend
             {
                 InitializeComponent();
 
-                var wa = SystemParameters.WorkArea;
-                MaxWidth = wa.Width; MaxHeight = wa.Height;
-
-                NavHome.Stroke = new SolidColorBrush(AccentC);
-                NavCode.Stroke = new SolidColorBrush(MutedC);
-                NavHub.Stroke = new SolidColorBrush(MutedC);
-                NavSettings.Stroke = new SolidColorBrush(MutedC);
-
-                Editor.TextChanged += (s, e) => UpdateLines();
-                Editor.AddHandler(ScrollViewer.ScrollChangedEvent, new ScrollChangedEventHandler((s, e) =>
-                    Canvas.SetTop(LineNumbers, -e.VerticalOffset)));
+                BuildAccents();
+                BuildThemes();
+                _ = InitEditorAsync();
 
                 PreviewKeyDown += (s, e) =>
                 {
@@ -92,12 +151,16 @@ namespace Legend
                     else if (e.Key == Key.F2) ShowPage(Page.Editor);
                     else if (e.Key == Key.F3) ShowPage(Page.Hub);
                     else if (e.Key == Key.F4) ShowPage(Page.Settings);
+                    else if (e.Key == Key.F11) ToggleMaximize();
                 };
-                TitleBar.MouseLeftButtonDown += (s, e) => { if (e.ButtonState == MouseButtonState.Pressed) DragMove(); };
+                TitleBar.MouseLeftButtonDown += (s, e) =>
+                {
+                    if (e.ClickCount == 2) { ToggleMaximize(); return; }
+                    if (e.ButtonState == MouseButtonState.Pressed) DragMove();
+                };
 
                 Loaded += (s, e) =>
                 {
-                    BeginAnimation(OpacityProperty, new DoubleAnimation(0, 1, TimeSpan.FromMilliseconds(260)));
                     Dispatcher.BeginInvoke(new Action(async () => {
                         await LoadScriptBloxScriptsAsync("");
                     }), DispatcherPriority.Loaded);
@@ -128,11 +191,13 @@ namespace Legend
                 quorum.MsgBoxLogs = false;
                 quorum.SetAutoAttach(autoAttach);
 
+                string version = typeof(MainWindow).Assembly.GetName().Version?.ToString(3) ?? "1.0.0";
+
                 try
                 {
                     quorum.SetWorkspace(workspace);
                     quorum.SetAutoexecute(autoexec);
-                    quorum.SetInfo("Legend", "1.0.0", "Legend/1.0.0", "Legend-Fingerprint");
+                    quorum.SetInfo("Legend", version, "Legend/" + version, "Legend-Fingerprint");
                     quorum.SetAttachNotification("Legend", "Attached.");
                 }
                 catch (Exception) { }
@@ -164,15 +229,32 @@ namespace Legend
                     logger.StartRobloxLogWatcher(1000);
                 }
 
+                ApplyInternalUI();
+
                 quorumReady = true;
-                Log("Quorum module loaded. " + quorum.BinDirectory, MutedC);
+                Log("Legend core loaded. " + quorum.BinDirectory, MutedC);
                 SetStatus(QuorumModule.IsRobloxOpen() ? "Not attached" : "Roblox closed", MutedC);
             }
             catch (Exception ex)
             {
-                Log("Quorum module failed to load: " + ex.Message, ErrorC);
+                Log("Legend core failed to load: " + ex.Message, ErrorC);
                 SetStatus("Module error", ErrorC);
             }
+        }
+
+        void ApplyInternalUI()
+        {
+            try
+            {
+                var t = Themes[Math.Max(0, themeIndex)];
+                var a = EditorAccentColor(t);
+
+                InternalUI.UseInternalUI = inGameConsole;
+                InternalUI.SetAccent(a.R / 255f, a.G / 255f, a.B / 255f, 1f);
+                InternalUI.SetWindowBg(t.Panel.R / 255f, t.Panel.G / 255f, t.Panel.B / 255f, 0.98f);
+                InternalUI.SetTextColor(t.Text.R / 255f, t.Text.G / 255f, t.Text.B / 255f, 1f);
+            }
+            catch (Exception) { }
         }
 
         void Logger_OnLog(string message, DColor color)
@@ -247,12 +329,13 @@ namespace Legend
 
         async void BtnInject_Click(object s, RoutedEventArgs e)
         {
-            if (!quorumReady || busy) { if (!quorumReady) Log("Quorum module is not loaded.", ErrorC); return; }
+            if (!quorumReady || busy) { if (!quorumReady) Log("Legend core is not loaded.", ErrorC); return; }
             busy = true;
             SetStatus("Attaching", WarningC);
             Log("Attaching to Roblox...", SoftC);
             try
             {
+                ApplyInternalUI();
                 var state = await Task.Run(() => quorum.AttachAPI(true));
                 ApplyState(state);
             }
@@ -264,11 +347,13 @@ namespace Legend
             finally { busy = false; }
         }
 
-        async void BtnExecute_Click(object s, RoutedEventArgs e)
+        async void BtnExecute_Click(object s, RoutedEventArgs e) => await ExecuteEditorScript();
+
+        async Task ExecuteEditorScript()
         {
-            string script = Editor.Text;
+            string script = editorText;
             if (string.IsNullOrWhiteSpace(script)) { Log("Nothing to execute.", WarningC); return; }
-            if (!quorumReady) { Log("Quorum module is not loaded.", ErrorC); return; }
+            if (!quorumReady) { Log("Legend core is not loaded.", ErrorC); return; }
             if (busy) { Log("Another operation is still running.", WarningC); return; }
 
             busy = true;
@@ -307,8 +392,7 @@ namespace Legend
             current.Text = text;
             current.Name = Path.GetFileName(dlg.FileName);
             current.Label.Text = current.Name;
-            Editor.Text = text;
-            UpdateLines();
+            SetEditorText(text);
             ShowPage(Page.Editor);
             Log("Opened " + dlg.FileName, SoftC);
         }
@@ -324,7 +408,7 @@ namespace Legend
 
             try
             {
-                File.WriteAllText(dlg.FileName, Editor.Text);
+                File.WriteAllText(dlg.FileName, editorText);
                 if (current != null)
                 {
                     current.Name = Path.GetFileName(dlg.FileName);
@@ -336,9 +420,11 @@ namespace Legend
         }
 
         void BtnMin_Click(object s, RoutedEventArgs e) => WindowState = WindowState.Minimized;
-        void BtnMax_Click(object s, RoutedEventArgs e) =>
-            WindowState = WindowState == WindowState.Maximized ? WindowState.Normal : WindowState.Maximized;
+        void BtnMax_Click(object s, RoutedEventArgs e) => ToggleMaximize();
         void BtnClose_Click(object s, RoutedEventArgs e) => Close();
+
+        void ToggleMaximize() =>
+            WindowState = WindowState == WindowState.Maximized ? WindowState.Normal : WindowState.Maximized;
 
         void BtnNavHome_Click(object s, RoutedEventArgs e) => ShowPage(Page.Home);
         void BtnNavCode_Click(object s, RoutedEventArgs e) => ShowPage(Page.Editor);
@@ -376,7 +462,7 @@ namespace Legend
                 if (el != null) Fade(el);
             }
 
-            if (page == Page.Editor) Dispatcher.BeginInvoke(new Action(() => Editor.Focus()), DispatcherPriority.Input);
+            if (page == Page.Editor) Dispatcher.BeginInvoke(new Action(FocusEditor), DispatcherPriority.Input);
         }
 
         static void Fade(FrameworkElement el)
@@ -390,9 +476,155 @@ namespace Legend
 
         static void SetStroke(Icon icon, Color to, bool animate)
         {
-            var b = (SolidColorBrush)icon.Stroke;
-            if (animate) Anim(b, to, 180);
-            else { b.BeginAnimation(SolidColorBrush.ColorProperty, null); b.Color = to; }
+            var target = new SolidColorBrush(to);
+            if (!animate) { icon.Stroke = target; return; }
+
+            if (icon.Stroke is SolidColorBrush b && !b.IsFrozen) target.Color = b.Color;
+            icon.Stroke = target;
+            Anim(target, to, 180);
+        }
+
+        void BuildThemes()
+        {
+            for (int i = 0; i < Themes.Length; i++)
+            {
+                int index = i;
+                var t = Themes[i];
+
+                var card = new Border
+                {
+                    Width = 124,
+                    Height = 56,
+                    CornerRadius = new CornerRadius(6),
+                    Background = new SolidColorBrush(t.Bg),
+                    BorderBrush = new SolidColorBrush(t.Line),
+                    BorderThickness = new Thickness(1),
+                    Margin = new Thickness(0, 0, 8, 0),
+                    Cursor = Cursors.Hand
+                };
+
+                var bar = new Border
+                {
+                    Height = 3,
+                    CornerRadius = new CornerRadius(1.5),
+                    Background = new SolidColorBrush(t.Accent),
+                    Margin = new Thickness(10, 10, 10, 0)
+                };
+
+                var name = new TextBlock
+                {
+                    Text = t.Name,
+                    FontSize = 10,
+                    Margin = new Thickness(10, 7, 0, 0),
+                    Foreground = new SolidColorBrush(t.Soft)
+                };
+
+                var stack = new StackPanel();
+                stack.Children.Add(bar);
+                stack.Children.Add(name);
+                card.Child = stack;
+
+                card.MouseLeftButtonUp += (s, e) => ApplyTheme(index);
+                themeCards.Add(card);
+                ThemeRow.Children.Add(card);
+            }
+
+            ApplyTheme(0);
+        }
+
+        void ApplyTheme(int index)
+        {
+            if (index < 0 || index >= Themes.Length) return;
+            var t = Themes[index];
+            themeIndex = index;
+
+            Resources["Bg"] = new SolidColorBrush(t.Bg);
+            Resources["Panel"] = new SolidColorBrush(t.Panel);
+            Resources["Panel2"] = new SolidColorBrush(t.Panel2);
+            Resources["Line"] = new SolidColorBrush(t.Line);
+            Resources["Text"] = new SolidColorBrush(t.Text);
+            Resources["Soft"] = new SolidColorBrush(t.Soft);
+            Resources["Muted"] = new SolidColorBrush(t.Muted);
+            Resources["Accent"] = new SolidColorBrush(t.Accent);
+            Resources["BlueAccent"] = new SolidColorBrush(t.Blue);
+
+            AccentC = t.Accent;
+            MutedC = t.Muted;
+            TextC = t.Text;
+            SoftC = t.Soft;
+            TabBgC = t.Panel2;
+            TabBgActiveC = Mix(t.Panel2, t.Text, 0.07);
+
+            SetStroke(NavHome, currentPage == Page.Home ? AccentC : MutedC, false);
+            SetStroke(NavCode, currentPage == Page.Editor ? AccentC : MutedC, false);
+            SetStroke(NavHub, currentPage == Page.Hub ? AccentC : MutedC, false);
+            SetStroke(NavSettings, currentPage == Page.Settings ? AccentC : MutedC, false);
+
+            foreach (var d in docs)
+            {
+                d.Bg.BeginAnimation(SolidColorBrush.ColorProperty, null);
+                d.Fg.BeginAnimation(SolidColorBrush.ColorProperty, null);
+                d.Bg.Color = d == current ? TabBgActiveC : TabBgC;
+                d.Fg.Color = d == current ? TextC : SoftC;
+            }
+
+            for (int i = 0; i < themeCards.Count; i++)
+            {
+                themeCards[i].BorderThickness = new Thickness(i == index ? 2 : 1);
+                themeCards[i].BorderBrush = new SolidColorBrush(i == index ? t.Accent : Themes[i].Line);
+            }
+
+            SyncAccents();
+            PushEditorTheme();
+            ApplyInternalUI();
+        }
+
+        void BuildAccents()
+        {
+            for (int i = 0; i < EditorAccents.Length; i++)
+            {
+                int index = i;
+                var ring = new Border
+                {
+                    Width = 28,
+                    Height = 28,
+                    CornerRadius = new CornerRadius(14),
+                    BorderThickness = new Thickness(2),
+                    BorderBrush = Brushes.Transparent,
+                    Margin = new Thickness(0, 0, 10, 0),
+                    Cursor = Cursors.Hand,
+                    ToolTip = EditorAccents[i].Name
+                };
+                ring.Child = new Border { Width = 20, Height = 20, CornerRadius = new CornerRadius(10) };
+                ring.MouseLeftButtonUp += (s, e) => SetEditorAccent(index);
+                accentCards.Add(ring);
+                AccentRow.Children.Add(ring);
+            }
+
+            TxtAccent.Text = EditorAccents[0].Name;
+        }
+
+        Color EditorAccentColor(Theme t) => editorAccent <= 0 ? t.Accent : C(EditorAccents[editorAccent].Hex);
+
+        void SyncAccents()
+        {
+            if (accentCards.Count == 0) return;
+            var t = Themes[Math.Max(0, themeIndex)];
+            for (int i = 0; i < accentCards.Count; i++)
+            {
+                var dot = (Border)accentCards[i].Child;
+                dot.Background = new SolidColorBrush(i == 0 ? t.Accent : C(EditorAccents[i].Hex));
+                accentCards[i].BorderBrush = new SolidColorBrush(i == editorAccent ? t.Text : Colors.Transparent);
+            }
+        }
+
+        void SetEditorAccent(int index)
+        {
+            if (index < 0 || index >= EditorAccents.Length) return;
+            editorAccent = index;
+            TxtAccent.Text = EditorAccents[index].Name;
+            SyncAccents();
+            PushEditorTheme();
         }
 
         static void SetScale(ScaleTransform t, double to, bool animate)
@@ -456,23 +688,20 @@ namespace Legend
 
         void Activate(Doc d)
         {
-            if (current == d) { if (currentPage == Page.Editor) Editor.Focus(); return; }
+            if (current == d) { if (currentPage == Page.Editor) FocusEditor(); return; }
 
             if (current != null)
             {
-                current.Text = Editor.Text;
+                current.Text = editorText;
                 Anim(current.Bg, TabBgC, 160);
                 Anim(current.Fg, SoftC, 160);
             }
             current = d;
-            Editor.Text = d.Text;
-            Editor.CaretIndex = Editor.Text.Length;
+            SetEditorText(d.Text);
             Anim(d.Bg, TabBgActiveC, 160);
             Anim(d.Fg, TextC, 160);
-            UpdateLines();
 
-            Editor.BeginAnimation(OpacityProperty, new DoubleAnimation(0.35, 1, TimeSpan.FromMilliseconds(160)));
-            if (currentPage == Page.Editor) Editor.Focus();
+            if (currentPage == Page.Editor) FocusEditor();
         }
 
         void CloseTab(Doc d)
@@ -508,18 +737,173 @@ namespace Legend
             e.Handled = true;
         }
 
-        void UpdateLines()
+        void SmoothScroll_PreviewMouseWheel(object sender, MouseWheelEventArgs e)
         {
-            int n = Editor.Text.Count(c => c == '\n') + 1;
-            var sb = new StringBuilder();
-            for (int i = 1; i <= n; i++) { if (i > 1) sb.Append('\n'); sb.Append(i); }
-            LineNumbers.Text = sb.ToString();
+            if (!(sender is ScrollViewer sv) || sv.ScrollableHeight <= 0) return;
+            e.Handled = true;
+
+            if (smoothViewer != sv || smoothTimer == null || !smoothTimer.IsEnabled)
+            {
+                smoothTarget = sv.VerticalOffset;
+                smoothViewer = sv;
+            }
+
+            smoothTarget = Math.Max(0, Math.Min(sv.ScrollableHeight, smoothTarget + (e.Delta > 0 ? -110 : 110)));
+
+            if (smoothTimer == null)
+            {
+                smoothTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(15) };
+                smoothTimer.Tick += (s2, e2) =>
+                {
+                    if (smoothViewer == null) { smoothTimer.Stop(); return; }
+
+                    double cur = smoothViewer.VerticalOffset;
+                    if (Math.Abs(smoothTarget - cur) < 0.5)
+                    {
+                        smoothViewer.ScrollToVerticalOffset(smoothTarget);
+                        smoothTimer.Stop();
+                        return;
+                    }
+                    smoothViewer.ScrollToVerticalOffset(cur + (smoothTarget - cur) * 0.3);
+                };
+            }
+            smoothTimer.Start();
+        }
+
+        async Task InitEditorAsync()
+        {
+            try
+            {
+                string data = Path.Combine(
+                    Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                    "Legend", "WebView2");
+                Directory.CreateDirectory(data);
+
+                var env = await CoreWebView2Environment.CreateAsync(null, data);
+                await EditorView.EnsureCoreWebView2Async(env);
+
+                var core = EditorView.CoreWebView2;
+                core.Settings.AreDefaultContextMenusEnabled = false;
+                core.Settings.IsStatusBarEnabled = false;
+                core.Settings.AreDevToolsEnabled = false;
+                core.Settings.IsZoomControlEnabled = false;
+                core.Settings.IsSwipeNavigationEnabled = false;
+                core.Settings.IsPasswordAutosaveEnabled = false;
+
+                string root = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "Assets", "Monaco");
+                core.SetVirtualHostNameToFolderMapping("legend.monaco", root, CoreWebView2HostResourceAccessKind.Allow);
+                core.WebMessageReceived += Editor_WebMessageReceived;
+                core.Navigate("https://legend.monaco/host.html");
+            }
+            catch (Exception ex)
+            {
+                Log("Editor failed to start: " + ex.Message, ErrorC);
+            }
+        }
+
+        void Editor_WebMessageReceived(object sender, CoreWebView2WebMessageReceivedEventArgs e)
+        {
+            string json;
+            try { json = e.TryGetWebMessageAsString(); }
+            catch { return; }
+            if (string.IsNullOrEmpty(json)) return;
+
+            try
+            {
+                using var doc = JsonDocument.Parse(json);
+                var root = doc.RootElement;
+                if (!root.TryGetProperty("type", out var typeEl)) return;
+
+                switch (typeEl.GetString())
+                {
+                    case "ready":
+                        editorReady = true;
+                        Log("Editor ready.", SoftC);
+                        PushEditorTheme();
+                        PushEditorFont();
+                        SetEditorText(editorText);
+                        break;
+
+                    case "change":
+                        editorText = root.TryGetProperty("text", out var t) ? t.GetString() ?? "" : "";
+                        if (current != null) current.Text = editorText;
+                        break;
+
+                    case "error":
+                        Log("Editor: " + (root.TryGetProperty("text", out var err) ? err.GetString() : "unknown"), ErrorC);
+                        break;
+
+                    case "run":
+                        if (currentPage != Page.Editor) return;
+                        _ = ExecuteEditorScript();
+                        break;
+
+                    case "key":
+                        if (!root.TryGetProperty("key", out var k)) return;
+                        switch (k.GetString())
+                        {
+                            case "F1": ShowPage(Page.Home); break;
+                            case "F2": ShowPage(Page.Editor); break;
+                            case "F3": ShowPage(Page.Hub); break;
+                            case "F4": ShowPage(Page.Settings); break;
+                            case "F11": ToggleMaximize(); break;
+                        }
+                        break;
+                }
+            }
+            catch (Exception ex) { Log("Editor bridge: " + ex.Message, ErrorC); }
+        }
+
+        void SetEditorText(string text)
+        {
+            editorText = text ?? "";
+            if (current != null) current.Text = editorText;
+            if (!editorReady) return;
+            try
+            {
+                _ = EditorView.CoreWebView2.ExecuteScriptAsync(
+                    "legendSetValue(" + JsonSerializer.Serialize(editorText) + ")");
+            }
+            catch { }
+        }
+
+        void FocusEditor()
+        {
+            if (!editorReady) return;
+            try { _ = EditorView.CoreWebView2.ExecuteScriptAsync("legendFocus()"); } catch { }
+        }
+
+        void PushEditorFont()
+        {
+            if (!editorReady) return;
+            try { _ = EditorView.CoreWebView2.ExecuteScriptAsync("legendSetFont(" + editorFontSize + ")"); }
+            catch { }
+        }
+
+        static string Hex(Color c) => "#" + c.R.ToString("X2") + c.G.ToString("X2") + c.B.ToString("X2");
+
+        void PushEditorTheme()
+        {
+            if (!editorReady) return;
+            var t = Themes[Math.Max(0, themeIndex)];
+            string js = "legendSetTheme(" + JsonSerializer.Serialize(new
+            {
+                bg = Hex(t.Bg),
+                panel = Hex(t.Panel),
+                panel2 = Hex(t.Panel2),
+                line = Hex(t.Line),
+                text = Hex(t.Text),
+                soft = Hex(t.Soft),
+                muted = Hex(t.Muted),
+                accent = Hex(EditorAccentColor(t))
+            }) + ")";
+            try { _ = EditorView.CoreWebView2.ExecuteScriptAsync(js); } catch { }
         }
 
         void BtnClear_Click(object s, RoutedEventArgs e)
         {
-            Editor.Clear();
-            Editor.Focus();
+            SetEditorText("");
+            FocusEditor();
         }
 
         async void HubSearchBox_KeyDown(object sender, KeyEventArgs e)
@@ -722,13 +1106,13 @@ namespace Legend
                 if (current != null)
                 {
                     current.Text = scriptCode;
-                    Editor.Text = scriptCode;
+                    SetEditorText(scriptCode);
                 }
                 else
                 {
                     var doc = AddTab();
                     doc.Text = scriptCode;
-                    Editor.Text = scriptCode;
+                    SetEditorText(scriptCode);
                 }
                 ShowPage(Page.Editor);
             };
@@ -803,11 +1187,8 @@ namespace Legend
             if (TxtFontSize == null) return;
             int val = (int)e.NewValue;
             TxtFontSize.Text = val + "px";
-            if (Editor != null)
-            {
-                Editor.FontSize = val;
-                LineNumbers.FontSize = val;
-            }
+            editorFontSize = val;
+            PushEditorFont();
         }
 
         void BtnCpuLimiter_Click(object sender, RoutedEventArgs e)
@@ -834,15 +1215,91 @@ namespace Legend
             TxtHardwareAccel.Style = hardwareAccel ? (Style)FindResource("Bold") : null;
         }
 
+        void BtnRestoreOnExit_Click(object sender, RoutedEventArgs e)
+        {
+            restoreOnExit = !restoreOnExit;
+            TxtRestoreOnExit.Text = restoreOnExit ? "Enabled" : "Disabled";
+            TxtRestoreOnExit.Foreground = restoreOnExit ? (Brush)FindResource("Positive") : (Brush)FindResource("Muted");
+            TxtRestoreOnExit.Style = restoreOnExit ? (Style)FindResource("Bold") : null;
+        }
+
+        void BtnInGameConsole_Click(object sender, RoutedEventArgs e)
+        {
+            inGameConsole = !inGameConsole;
+            TxtInGameConsole.Text = inGameConsole ? "Enabled" : "Disabled";
+            TxtInGameConsole.Foreground = inGameConsole ? (Brush)FindResource("Positive") : (Brush)FindResource("Muted");
+            TxtInGameConsole.Style = inGameConsole ? (Style)FindResource("Bold") : null;
+
+            ApplyInternalUI();
+            Log(inGameConsole ? "In-game console enabled. Attach to see it." : "In-game console disabled.", SoftC);
+        }
+
+        async void BtnUnpatchNow_Click(object sender, RoutedEventArgs e)
+        {
+            if (!quorumReady) { Log("Legend core is not loaded.", ErrorC); return; }
+            if (busy) { Log("Another operation is still running.", WarningC); return; }
+
+            busy = true;
+            try
+            {
+                if (!quorum.HasPatchedInstall())
+                {
+                    Log("No patched Roblox install to restore.", SoftC);
+                    return;
+                }
+
+                bool restored = await Task.Run(() => quorum.UnPatch());
+                Log(restored ? "Roblox restored to the original binary." : "Nothing restored. Close Roblox and try again.",
+                    restored ? PositiveC : WarningC);
+            }
+            catch (Exception ex) { Log("Restore failed: " + ex.Message, ErrorC); }
+            finally { busy = false; }
+        }
+
         void BtnResetSettings_Click(object sender, RoutedEventArgs e)
         {
+            if (themeIndex != 0) ApplyTheme(0);
             if (alwaysOnTop) BtnAlwaysOnTop_Click(null, null);
             if (autoAttach) BtnAutoAttach_Click(null, null);
             if (!showTerminal) BtnShowTerminal_Click(null, null);
             if (cpuLimiter) BtnCpuLimiter_Click(null, null);
             if (!hardwareAccel) BtnHardwareAccel_Click(null, null);
-            SliderFontSize.Value = 11;
+            if (!restoreOnExit) BtnRestoreOnExit_Click(null, null);
+            if (inGameConsole) BtnInGameConsole_Click(null, null);
+            SliderFontSize.Value = 13;
             SliderCpu.Value = 10;
+            SetEditorAccent(0);
+        }
+
+        [DllImport("dwmapi.dll")]
+        static extern int DwmSetWindowAttribute(IntPtr hwnd, int attribute, ref int value, int size);
+
+        const int DWMWA_WINDOW_CORNER_PREFERENCE = 33;
+        const int DWMWCP_ROUND = 2;
+
+        protected override void OnSourceInitialized(EventArgs e)
+        {
+            base.OnSourceInitialized(e);
+            try
+            {
+                int round = DWMWCP_ROUND;
+                DwmSetWindowAttribute(new WindowInteropHelper(this).Handle,
+                    DWMWA_WINDOW_CORNER_PREFERENCE, ref round, sizeof(int));
+            }
+            catch (Exception) { }
+        }
+
+        protected override void OnClosing(System.ComponentModel.CancelEventArgs e)
+        {
+            base.OnClosing(e);
+            if (e.Cancel) return;
+
+            try
+            {
+                if (quorumReady && restoreOnExit && quorum.HasPatchedInstall())
+                    quorum.ShowUnPatchPrompt(new WindowInteropHelper(this).Handle);
+            }
+            catch (Exception ex) { Log("Restore failed: " + ex.Message, ErrorC); }
         }
 
         protected override void OnClosed(EventArgs e)

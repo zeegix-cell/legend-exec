@@ -1,0 +1,241 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  html, body { margin: 0; padding: 0; height: 100%; overflow: hidden; background: #0B0B0B; }
+  #host { position: absolute; inset: 0; }
+  .monaco-editor .scroll-decoration { box-shadow: none !important; }
+  .monaco-editor, .monaco-editor-background, .monaco-editor .margin { background-color: var(--legend-bg) !important; }
+  .monaco-editor .line-numbers { font-feature-settings: "tnum"; }
+  .monaco-editor .current-line { border: none !important; }
+</style>
+</head>
+<body>
+<div id="host"></div>
+<script src="vs/loader.js"></script>
+<script>
+(function () {
+  var api = window.chrome && window.chrome.webview;
+  function post(msg) { if (api) api.postMessage(JSON.stringify(msg)); }
+
+  window.addEventListener('error', function (e) {
+    post({ type: 'error', text: (e.message || 'script error') + ' @ ' + (e.filename || '?') + ':' + (e.lineno || 0) });
+  });
+  window.addEventListener('unhandledrejection', function (e) {
+    post({ type: 'error', text: 'promise: ' + (e.reason && e.reason.message ? e.reason.message : e.reason) });
+  });
+
+  var suppress = false;
+  var editor = null;
+  var theme = { bg: '#0B0B0B', panel: '#111111', panel2: '#161616', line: '#1E1E1E', text: '#E6E6E6', soft: '#BDBDBD', muted: '#6E6E6E', accent: '#F0F1F3' };
+  var fontSize = 13;
+
+  // fixed syntax hues, tuned for dark grounds; accent drives keyword/caret/selection
+  var SYN = {
+    string: '#9ECE9A',
+    escape: '#C6E8B8',
+    number: '#D8A46B',
+    builtin: '#7FB2FF',
+    key: '#8FD3E8',
+    invalid: '#E5544B'
+  };
+
+  require.config({ paths: { vs: 'vs' } });
+
+  function noHash(hex) { return hex.replace('#', ''); }
+
+  function withAlpha(hex, alpha) {
+    var h = hex.replace('#', '');
+    if (h.length === 3) h = h[0] + h[0] + h[1] + h[1] + h[2] + h[2];
+    return '#' + h + ('0' + alpha.toString(16)).slice(-2);
+  }
+
+  function defineTheme() {
+    monaco.editor.defineTheme('legend', {
+      base: 'vs-dark',
+      inherit: true,
+      rules: [
+        { token: '', foreground: noHash(theme.text) },
+        { token: 'comment', foreground: noHash(theme.muted), fontStyle: 'italic' },
+        { token: 'keyword', foreground: noHash(theme.accent) },
+        { token: 'keyword.operator', foreground: noHash(theme.accent) },
+        { token: 'identifier', foreground: noHash(theme.text) },
+        { token: 'key', foreground: noHash(SYN.key) },
+        { token: 'string', foreground: noHash(SYN.string) },
+        { token: 'string.escape', foreground: noHash(SYN.escape) },
+        { token: 'string.invalid', foreground: noHash(SYN.invalid) },
+        { token: 'number', foreground: noHash(SYN.number) },
+        { token: 'regexp', foreground: noHash(SYN.string) },
+        { token: 'type', foreground: noHash(SYN.builtin) },
+        { token: 'predefined', foreground: noHash(SYN.builtin) },
+        { token: 'function', foreground: noHash(SYN.key) },
+        { token: 'delimiter', foreground: noHash(theme.soft) },
+        { token: 'delimiter.bracket', foreground: noHash(theme.soft) },
+        { token: 'delimiter.parenthesis', foreground: noHash(theme.soft) },
+        { token: 'delimiter.array', foreground: noHash(theme.soft) },
+        { token: 'operator', foreground: noHash(theme.muted) }
+      ],
+      colors: {
+        'editor.background': theme.bg,
+        'editor.foreground': theme.text,
+        'editorGutter.background': theme.bg,
+        'editorLineNumber.foreground': theme.muted,
+        'editorLineNumber.activeForeground': theme.accent,
+        'editorLineNumber.dimmedForeground': theme.muted,
+        'editor.lineHighlightBackground': theme.panel2,
+        'editor.lineHighlightBorder': '#00000000',
+        'editor.rangeHighlightBackground': withAlpha(theme.accent, 0x1A),
+        'editorCursor.foreground': theme.accent,
+        'editorCursor.background': theme.bg,
+        'editor.selectionBackground': withAlpha(theme.accent, 0x33),
+        'editor.inactiveSelectionBackground': withAlpha(theme.accent, 0x1A),
+        'editor.selectionHighlightBackground': withAlpha(theme.accent, 0x18),
+        'editor.selectionHighlightBorder': '#00000000',
+        'editor.wordHighlightBackground': withAlpha(theme.text, 0x10),
+        'editor.wordHighlightStrongBackground': withAlpha(theme.accent, 0x1A),
+        'editor.findMatchBackground': withAlpha(theme.accent, 0x45),
+        'editor.findMatchHighlightBackground': withAlpha(theme.accent, 0x22),
+        'editor.findMatchBorder': theme.accent,
+        'editor.findRangeHighlightBackground': withAlpha(theme.accent, 0x14),
+        'editorIndentGuide.background1': theme.line,
+        'editorIndentGuide.activeBackground1': withAlpha(theme.accent, 0x55),
+        'editorWhitespace.foreground': withAlpha(theme.muted, 0x66),
+        'editorBracketMatch.background': withAlpha(theme.accent, 0x22),
+        'editorBracketMatch.border': withAlpha(theme.accent, 0x99),
+        'editorBracketHighlight.foreground1': theme.accent,
+        'editorBracketHighlight.foreground2': SYN.number,
+        'editorBracketHighlight.foreground3': SYN.string,
+        'editorBracketHighlight.foreground4': SYN.builtin,
+        'editorBracketHighlight.foreground5': SYN.key,
+        'editorBracketHighlight.foreground6': theme.soft,
+        'editorBracketHighlight.unexpectedBracket.foreground': SYN.invalid,
+        'editorBracketPairGuide.background1': theme.line,
+        'editorBracketPairGuide.activeBackground1': withAlpha(theme.accent, 0x44),
+        'editor.foldBackground': withAlpha(theme.accent, 0x10),
+        'editorWidget.background': theme.panel,
+        'editorWidget.foreground': theme.text,
+        'editorWidget.border': theme.line,
+        'editorSuggestWidget.background': theme.panel,
+        'editorSuggestWidget.border': theme.line,
+        'editorSuggestWidget.foreground': theme.soft,
+        'editorSuggestWidget.selectedBackground': theme.panel2,
+        'editorSuggestWidget.selectedForeground': theme.text,
+        'editorSuggestWidget.highlightForeground': theme.accent,
+        'editorSuggestWidget.focusHighlightForeground': theme.accent,
+        'editorSuggestWidget.matchHighlightBackground': withAlpha(theme.accent, 0x33),
+        'editorHoverWidget.background': theme.panel,
+        'editorHoverWidget.foreground': theme.text,
+        'editorHoverWidget.border': theme.line,
+        'scrollbar.shadow': '#00000000',
+        'scrollbarSlider.background': withAlpha(theme.soft, 0x1E),
+        'scrollbarSlider.hoverBackground': withAlpha(theme.soft, 0x38),
+        'scrollbarSlider.activeBackground': withAlpha(theme.accent, 0x4A),
+        'editorOverviewRuler.border': '#00000000',
+        'editorOverviewRuler.findMatchForeground': withAlpha(theme.accent, 0xAA),
+        'editorOverviewRuler.selectionHighlightForeground': withAlpha(theme.accent, 0x66),
+        'minimap.background': theme.bg,
+        'editorError.foreground': SYN.invalid,
+        'editorWarning.foreground': SYN.number,
+        'editorInfo.foreground': SYN.builtin,
+        'editorLink.activeForeground': theme.accent
+      }
+    });
+  }
+
+  window.legendSetTheme = function (t) {
+    for (var k in t) theme[k] = t[k];
+    document.documentElement.style.setProperty('--legend-bg', theme.bg);
+    document.body.style.background = theme.bg;
+    if (editor) {
+      defineTheme();
+      monaco.editor.setTheme('legend');
+    }
+  };
+
+  window.legendSetFont = function (size) {
+    fontSize = size;
+    if (editor) editor.updateOptions({ fontSize: size, lineHeight: Math.round(size * 1.65) });
+  };
+
+  window.legendSetValue = function (text) {
+    if (!editor) return;
+    suppress = true;
+    editor.setValue(text == null ? '' : text);
+    editor.setPosition({ lineNumber: 1, column: 1 });
+    suppress = false;
+  };
+
+  window.legendFocus = function () {
+    if (editor) editor.focus();
+  };
+
+  require(['vs/editor/editor.main'], function () {
+    defineTheme();
+    editor = monaco.editor.create(document.getElementById('host'), {
+      value: '',
+      language: 'lua',
+      theme: 'legend',
+      fontSize: fontSize,
+      lineHeight: Math.round(fontSize * 1.65),
+      fontFamily: "'Cascadia Mono', 'Consolas', 'Courier New', monospace",
+      fontLigatures: false,
+      lineNumbers: 'on',
+      lineNumbersMinChars: 3,
+      lineDecorationsWidth: 14,
+      renderLineHighlight: 'line',
+      renderLineHighlightOnlyWhenFocus: false,
+      cursorBlinking: 'smooth',
+      cursorSmoothCaretAnimation: 'on',
+      cursorWidth: 2,
+      smoothScrolling: true,
+      minimap: { enabled: false },
+      scrollBeyondLastLine: false,
+      automaticLayout: true,
+      folding: true,
+      showFoldingControls: 'mouseover',
+      glyphMargin: false,
+      matchBrackets: 'always',
+      bracketPairColorization: { enabled: true, independentColorPoolPerBracketType: true },
+      guides: { bracketPairs: true, indentation: true, highlightActiveIndentation: true },
+      renderWhitespace: 'selection',
+      padding: { top: 14, bottom: 14 },
+      scrollbar: { verticalScrollbarSize: 9, horizontalScrollbarSize: 9, useShadows: false },
+      overviewRulerBorder: false,
+      hideCursorInOverviewRuler: true,
+      wordWrap: 'off',
+      tabSize: 4,
+      insertSpaces: true,
+      contextmenu: false,
+      fixedOverflowWidgets: true,
+      stickyScroll: { enabled: false },
+      occurrencesHighlight: 'singleFile',
+      selectionHighlight: true,
+      roundedSelection: false,
+      lightbulb: { enabled: false },
+      unicodeHighlight: { ambiguousCharacters: false }
+    });
+
+    editor.onDidChangeModelContent(function () {
+      if (suppress) return;
+      post({ type: 'change', text: editor.getValue() });
+    });
+
+    editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.Enter, function () {
+      post({ type: 'run' });
+    });
+
+    window.addEventListener('keydown', function (e) {
+      if (['F1', 'F2', 'F3', 'F4', 'F11'].indexOf(e.key) !== -1) {
+        e.preventDefault();
+        post({ type: 'key', key: e.key });
+      }
+    }, true);
+
+    post({ type: 'ready', lines: editor.getModel().getLineCount() });
+  });
+})();
+</script>
+</body>
+</html>

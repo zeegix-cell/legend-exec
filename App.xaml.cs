@@ -60,6 +60,11 @@ namespace Legend
             }
 
             SetCurrentProcessExplicitAppUserModelID(AppUserModelId);
+
+            QuorumAPI.QuorumModule.UseAutoUpdate = true;
+            QuorumAPI.QuorumModule.AutoUpdateLogs = false;
+            QuorumAPI.QuorumModule.ForceUnPatch = false;
+
             base.OnStartup(e);
 
             try
